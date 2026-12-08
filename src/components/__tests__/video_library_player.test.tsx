@@ -30,6 +30,16 @@ async function load(onTopicChange?: (key: string, topic: string) => void) {
   await screen.findByRole("button", { name: "下载当前机位" });
 }
 describe("video player compatibility", () => {
+  it("passes the current playback second to the optional Agent draft action", async () => {
+    const onAsk = vi.fn();
+    render(<VideoLibraryPlayer course={downloadCourse} session={{ id: "a", title: "课堂", videos: [recording] }}
+      initialKey="canvas:a" onClose={() => {}} onSummarize={() => {}} onAsk={onAsk} />);
+    const button = await screen.findByRole("button", { name: "在 Agent 中提问此处" });
+    const player = document.querySelector("video")!;
+    player.currentTime = 123.8;
+    fireEvent.click(button);
+    expect(onAsk).toHaveBeenCalledWith(recording, 123);
+  });
   it("switches day playlists without reading the previous selection from the new day", async () => {
     const props = { onClose: vi.fn(), onSummarize: vi.fn() };
     const first = { id: "date:2026-09-28", title: "第一天", videos: [recording] };

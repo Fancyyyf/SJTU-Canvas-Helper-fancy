@@ -37,6 +37,7 @@ import { subscribeAppData } from "../lib/app_data";
 import { inspectSummaryScope, type SummaryPreflight } from "../lib/video_summary_preflight";
 import { readVideoTopics, recordingTopic, validVideoTopic } from "../lib/video_topics";
 import { downloadCourseContext, downloadDirectory, type DownloadCourse } from "../lib/downloads";
+import { prepareVideoAgentDraft, stageVideoAgentDraft, videoAgentBridgeEnabled } from "../lib/video_agent_bridge";
 
 const isPlayable = (video: CanvasVideo) => video.playable || !!video.alternatives?.some((v) => v.playable);
 const hasSubtitleSource = (video: CanvasVideo) => [video, ...(video.alternatives ?? [])].some((v) => v.source !== "legacy");
@@ -158,6 +159,16 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
     }
   }, [active]);
   const [messageApi, contextHolder] = useAppMessage();
+  const openVideoAgentDraft = async (selection: readonly CanvasVideo[], action: "ask" | "summarize", timeSeconds?: number) => {
+    try {
+      const draft = await prepareVideoAgentDraft(selection, { action, timeSeconds });
+      stageVideoAgentDraft(draft);
+      window.history.pushState(null, "", "/agent");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    } catch (error) {
+      messageApi.error(`无法准备 Agent 引用：${error}`);
+    }
+  };
   const sessions = useMemo(() => groupVideoSessions(videos), [videos]);
   const dateGroups = useMemo(() => groupSessionsByDate(sessions.map((session) => ({ session }))), [sessions]);
   const scopes = useMemo(() => selectedSessionScopes(sessions, selected), [sessions, selected]);
@@ -285,6 +296,7 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
   const rowActions = (scope: VideoSession, playbackScope = scope, key?: string) => <TableCell align="right"><Stack direction="row" gap={0.5} justifyContent="flex-end" sx={{ whiteSpace: "nowrap" }}>
     <Button size="small" sx={{ minWidth: 40 }} disabled={!scope.videos.some(isPlayable)} onClick={() => play(playbackScope, key)}>播放</Button>
     <Button size="small" sx={{ minWidth: 40 }} onClick={() => download([scope])}>下载</Button>
+    {videoAgentBridgeEnabled && <Button size="small" onClick={() => void openVideoAgentDraft(scope.videos, "summarize")}>Agent 草稿</Button>}
     <Button size="small" sx={{ minWidth: 64 }} disabled={!scope.videos.some(canSummarizeRecording)} onClick={() => summarize([scope])}>AI 总结</Button>
   </Stack></TableCell>;
   const chatPanel = <FileAIChatModal embedded loadingLabel={chatProgress || "等待模型回复"} open={chatOpen} title={`${chatTitle} · ${chatScope.map((scope) => scope.title).join("；")}`} messages={chatMessages} loading={chatLoading} onClose={() => setChatOpen(false)} onSend={sendMessage} input={summary.input} onInputChange={(input) => videoSummarySession.update({ input })}
@@ -300,7 +312,7 @@ export default function VideoPage({ active = true }: { active?: boolean }) {
       } }} />
 
   const learningPanels = <Box ref={workspaceRef} sx={{ scrollMarginTop: 16, display: "grid", gridTemplateColumns: player && !playerMini && chatOpen ? { xs: "minmax(0, 1fr)", md: "minmax(0, 1.2fr) minmax(340px, 1fr)" } : "minmax(0, 1fr)", gap: 2, alignItems: "start" }}>
-        {player && <VideoLibraryPlayer course={player.course} topics={topics} onTopicChange={updateTopic} onMiniChange={setPlayerMini} session={player.session} initialKey={player.key} seconds={player.seconds} seekRequest={player.nonce} onClose={() => setPlayer(undefined)} onSummarize={(video) => summarize([{ ...player.session, id: recordingKey(video), title: `${player.session.title} · ${video.courseBeginTime?.slice(11, 16) || video.videoName}`, videos: [video] }])} />}
+        {player && <VideoLibraryPlayer course={player.course} topics={topics} onTopicChange={updateTopic} onMiniChange={setPlayerMini} session={player.session} initialKey={player.key} seconds={player.seconds} seekRequest={player.nonce} onClose={() => setPlayer(undefined)} onSummarize={(video) => summarize([{ ...player.session, id: recordingKey(video), title: `${player.session.title} · ${video.courseBeginTime?.slice(11, 16) || video.videoName}`, videos: [video] }])} onAsk={videoAgentBridgeEnabled ? (video, seconds) => { void openVideoAgentDraft([video], "ask", seconds); } : undefined} />}
         {chatOpen && <Card sx={{ ...surfaceCardSx, minWidth: 0 }}><Stack direction="row" gap={1} flexWrap="wrap" alignItems="center" sx={{ px: 2, pt: 1 }}>
           <Box sx={{ flex: 1 }}>
             <Typography variant="body2">{cacheNotice}</Typography>

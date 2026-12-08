@@ -30,20 +30,20 @@ function playbackURL(url: string, port: number, source: CanvasVideo["source"]): 
   return url;
 }
 
-export default function VideoLibraryPlayer({ session, course, initialKey, seconds = 0, seekRequest, onMiniChange, topics = {}, onTopicChange, onClose, onSummarize }: {
+export default function VideoLibraryPlayer({ session, course, initialKey, seconds = 0, seekRequest, onMiniChange, topics = {}, onTopicChange, onClose, onSummarize, onAsk }: {
   course?: DownloadCourse;
-  session: VideoSession; initialKey: string; seconds?: number; seekRequest?: string; onMiniChange?: (mini: boolean) => void; topics?: Record<string, string>; onTopicChange?: (key: string, topic: string) => void; onClose: () => void; onSummarize: (video: CanvasVideo) => void;
+  session: VideoSession; initialKey: string; seconds?: number; seekRequest?: string; onMiniChange?: (mini: boolean) => void; topics?: Record<string, string>; onTopicChange?: (key: string, topic: string) => void; onClose: () => void; onSummarize: (video: CanvasVideo) => void; onAsk?: (video: CanvasVideo, seconds: number) => void;
 }) {
   // Replacing the playlist can invalidate the previous selection before effects
   // run. Mount a fresh selection for that range, while preserving playback on
   // ordinary parent renders and same-range citation seeks.
   if (!session.videos.length) return <Alert severity="info">此播放范围内没有录像。<Button onClick={onClose}>关闭播放</Button></Alert>;
-  return <PlayerSession key={JSON.stringify([course?.id, session.id, session.videos.map(recordingKey)])} {...{ session, course, initialKey, seconds, seekRequest, onMiniChange, topics, onTopicChange, onClose, onSummarize }} />;
+  return <PlayerSession key={JSON.stringify([course?.id, session.id, session.videos.map(recordingKey)])} {...{ session, course, initialKey, seconds, seekRequest, onMiniChange, topics, onTopicChange, onClose, onSummarize, onAsk }} />;
 }
 
-function PlayerSession({ session, course, initialKey, seconds = 0, seekRequest, onMiniChange, topics = {}, onTopicChange, onClose, onSummarize }: {
+function PlayerSession({ session, course, initialKey, seconds = 0, seekRequest, onMiniChange, topics = {}, onTopicChange, onClose, onSummarize, onAsk }: {
   course?: DownloadCourse;
-  session: VideoSession; initialKey: string; seconds?: number; seekRequest?: string; onMiniChange?: (mini: boolean) => void; topics?: Record<string, string>; onTopicChange?: (key: string, topic: string) => void; onClose: () => void; onSummarize: (video: CanvasVideo) => void;
+  session: VideoSession; initialKey: string; seconds?: number; seekRequest?: string; onMiniChange?: (mini: boolean) => void; topics?: Record<string, string>; onTopicChange?: (key: string, topic: string) => void; onClose: () => void; onSummarize: (video: CanvasVideo) => void; onAsk?: (video: CanvasVideo, seconds: number) => void;
 }) {
   const [mini, setMini] = useState(false);
   const [active, setActive] = useState(() => session.videos.some((v) => recordingKey(v) === initialKey) ? initialKey : recordingKey(session.videos.find((v) => v.playable || v.alternatives?.some((a) => a.playable)) ?? session.videos[0]));
@@ -232,6 +232,7 @@ function PlayerSession({ session, course, initialKey, seconds = 0, seekRequest, 
             {tracks[main] && <Button onClick={() => { enqueueVideoTrack(video, tracks[main], main, course); setDownloadNotice(`机位 ${main + 1} 已加入下载任务`); }}>下载当前机位</Button>}
             <Button onClick={() => setSettings(!settings)}>播放设置</Button>
             <Button variant="contained" disabled={!canSummarizeRecording(video)} onClick={() => onSummarize(video)}>总结当前小节</Button>
+            {onAsk && <Button onClick={() => onAsk(video, Math.floor(mainRef.current?.currentTime || 0))}>在 Agent 中提问此处</Button>}
           </Stack>
           {!mini && <Stack spacing={1} sx={{ p: 1.5, bgcolor: "action.hover", borderRadius: 1 }}>
             <Stack direction="row" flexWrap="wrap" gap={1} alignItems="center">
