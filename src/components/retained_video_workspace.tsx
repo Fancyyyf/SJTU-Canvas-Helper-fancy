@@ -1,7 +1,8 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { Suspense, useEffect, useState, type ReactNode } from "react";
 import { matchPath, useLocation } from "react-router-dom";
 import { useVideoWorkspaceRevision } from "../lib/video_workspace";
 import { WorkspaceActivity } from "../lib/workspace_activity";
+import WorkspaceLoading from "./workspace_loading";
 
 function WorkspaceLifetime({ active, children }: { active: boolean; children: (active: boolean) => ReactNode }) {
   const [visited, setVisited] = useState(false);
@@ -9,7 +10,9 @@ function WorkspaceLifetime({ active, children }: { active: boolean; children: (a
   if (!active && !visited) return null;
   // Keep the actual media DOM/HLS instance, not just a saved playback timestamp.
   return <div hidden={!active} aria-hidden={!active} data-testid="retained-video-workspace">
-    <WorkspaceActivity.Provider value={active}>{children(active)}</WorkspaceActivity.Provider>
+    <WorkspaceActivity.Provider value={active}>
+      <Suspense fallback={<WorkspaceLoading />}>{children(active)}</Suspense>
+    </WorkspaceActivity.Provider>
   </div>;
 }
 
