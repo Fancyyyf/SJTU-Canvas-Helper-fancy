@@ -34,7 +34,7 @@ use crate::{
 };
 
 use super::{
-    constants::{COURSES_CACHE_KEY, RELATIONSHIP_CACHE_KEY},
+    constants::{COURSES_CACHE_KEY, ME_CACHE_KEY, RELATIONSHIP_CACHE_KEY},
     credentials::{self, OsCredentialStore},
     App,
 };
@@ -846,7 +846,16 @@ impl App {
     }
 
     pub async fn get_me(&self) -> Result<User> {
-        self.client.get_me(&self.config.read().await.token).await
+        use sha2::{Digest, Sha256};
+        let config = self.config.read().await.clone();
+        let token_hash = Sha256::digest(config.token.as_bytes());
+        let key = format!("{ME_CACHE_KEY}:{}:{token_hash:x}", Self::get_base_url(&config.account_type));
+        if let Some(user) = self.cache.get(&key)? {
+            return Ok(user);
+        }
+        let user = self.client.get_me(&config.token).await?;
+        self.cache.set_with_ttl(key, user.clone(), Duration::from_secs(15 * 60))?;
+        Ok(user)
     }
 
     pub async fn list_discussion_topics(&self, course_id: i64) -> Result<Vec<DiscussionTopic>> {
@@ -1777,6 +1786,7 @@ try {{
 #[cfg(test)]
 mod live_proxy_tests {
     use super::*;
+    use httpmock::prelude::*;
 
     fn proxy_app(port: u16) -> App {
         App {
@@ -1786,6 +1796,28 @@ mod live_proxy_tests {
             handle: Default::default(), mcp_handle: Default::default(), cache: Default::default(), health: Default::default(),
             attendance_handle: Default::default(), attendance_status: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn get_me_cache_is_scoped_to_the_active_token() {
+        let server = MockServer::start();
+        let first = server.mock(|when, then| {
+            when.method(GET).path("/api/v1/users/self").header("Authorization", "Bearer first");
+            then.status(200).json_body(serde_json::to_value(User { id: 1, name: "First".into(), ..Default::default() }).unwrap());
+        });
+        let second = server.mock(|when, then| {
+            when.method(GET).path("/api/v1/users/self").header("Authorization", "Bearer second");
+            then.status(200).json_body(serde_json::to_value(User { id: 2, name: "Second".into(), ..Default::default() }).unwrap());
+        });
+        let app = proxy_app(3030);
+        app.client.set_base_url(server.base_url()).await;
+        app.config.write().await.token = "first".into();
+        assert_eq!(app.get_me().await.unwrap().id, 1);
+        assert_eq!(app.get_me().await.unwrap().id, 1);
+        app.config.write().await.token = "second".into();
+        assert_eq!(app.get_me().await.unwrap().id, 2);
+        first.assert_hits(1);
+        second.assert_hits(1);
     }
 
     #[tokio::test]

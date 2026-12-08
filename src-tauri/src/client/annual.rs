@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Datelike};
+use futures::{stream, StreamExt};
 
 use super::Client;
 use crate::{
@@ -31,8 +32,13 @@ impl Client {
         let mut active_days = HashSet::new();
         let mut first_submit_at: Option<String> = None;
         let mut last_submit_at: Option<String> = None;
-        for course in courses {
-            let assignments = self.list_course_assignments(course.id, token).await?;
+        let mut requests = stream::iter(courses.into_iter().map(|course| async move {
+            self.list_course_assignments(course.id, token)
+                .await
+                .map(|assignments| (course, assignments))
+        })).buffer_unordered(4);
+        while let Some(result) = requests.next().await {
+            let (course, assignments) = result?;
             let mut submit_time_list = vec![];
             let mut assignment_count = 0;
             let mut submitted_count = 0;
@@ -94,5 +100,64 @@ impl Client {
             last_submit_at,
             course_to_statistic,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Client;
+    use crate::model::{Assignment, Course, Submission, Term};
+    use httpmock::prelude::*;
+
+    #[tokio::test]
+    async fn annual_report_aggregates_parallel_course_reads() {
+        let server = MockServer::start();
+        let courses = server.mock(|when, then| {
+            when.method(GET).path("/api/v1/courses");
+            then.status(200)
+                .header("Link", "</api/v1/courses>; rel=\"last\"")
+                .json_body(serde_json::to_value(vec![
+                    Course { id: 1, name: "A".into(), term: Term { start_at: Some("2025-02-01T00:00:00Z".into()), ..Default::default() }, ..Default::default() },
+                    Course { id: 2, name: "B".into(), term: Term { start_at: Some("2025-09-01T00:00:00Z".into()), ..Default::default() }, ..Default::default() },
+                    Course { id: 3, name: "Old".into(), term: Term { start_at: Some("2024-09-01T00:00:00Z".into()), ..Default::default() }, ..Default::default() },
+                ]).unwrap());
+        });
+        let first = server.mock(|when, then| {
+            when.method(GET).path("/api/v1/courses/1/assignments");
+            then.status(200)
+                .header("Link", "</api/v1/courses/1/assignments>; rel=\"last\"")
+                .json_body(serde_json::to_value(vec![Assignment {
+                    id: 11, course_id: 1, name: "Homework".into(), points_possible: Some(10.0),
+                    submission: Some(Submission { submitted_at: Some("2025-03-01T12:00:00Z".into()), grade: Some("9".into()), ..Default::default() }),
+                    ..Default::default()
+                }]).unwrap());
+        });
+        let second = server.mock(|when, then| {
+            when.method(GET).path("/api/v1/courses/2/assignments");
+            then.status(200)
+                .header("Link", "</api/v1/courses/2/assignments>; rel=\"last\"")
+                .json_body(serde_json::to_value(vec![Assignment {
+                    id: 22, course_id: 2, name: "Lab".into(), points_possible: Some(20.0),
+                    submission: Some(Submission { submitted_at: Some("2025-10-01T12:00:00Z".into()), grade: Some("18".into()), ..Default::default() }),
+                    ..Default::default()
+                }]).unwrap());
+        });
+        let old = server.mock(|when, then| {
+            when.method(GET).path("/api/v1/courses/3/assignments");
+            then.status(200).json_body(serde_json::json!([]));
+        });
+
+        let client = Client::new_without_proxy(server.base_url().as_str(), "", "", "", None);
+        let report = client.generate_annual_report("token", 2025).await.unwrap();
+        courses.assert_hits(1);
+        first.assert_hits(1);
+        second.assert_hits(1);
+        old.assert_hits(0);
+        assert_eq!(report.active_day_count, 2);
+        assert_eq!(report.first_submit_at.as_deref(), Some("2025-03-01T12:00:00Z"));
+        assert_eq!(report.last_submit_at.as_deref(), Some("2025-10-01T12:00:00Z"));
+        assert_eq!(report.course_to_statistic.len(), 2);
+        assert_eq!(report.course_to_statistic[&1].total_score, 9.0);
+        assert_eq!(report.course_to_statistic[&2].total_score, 18.0);
     }
 }
