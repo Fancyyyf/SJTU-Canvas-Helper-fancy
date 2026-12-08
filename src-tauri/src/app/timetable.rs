@@ -69,7 +69,7 @@ fn semester_start(value: &serde_json::Value) -> Option<String> {
     let pattern = regex::Regex::new(r"20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}").ok()?;
     let mut dates = value.get("rqazcList")?.as_array()?.iter()
         .filter_map(|item| serde_json::to_string(item).ok())
-        .flat_map(|text| pattern.find_iter(&text).map(|match_| match_.as_str().replace('/', "-").replace('.', "-")).collect::<Vec<_>>())
+        .flat_map(|text| pattern.find_iter(&text).map(|match_| match_.as_str().replace(['/', '.'], "-")).collect::<Vec<_>>())
         .filter_map(|text| chrono::NaiveDate::parse_from_str(&text, "%Y-%m-%d").ok())
         .collect::<Vec<_>>();
     dates.sort_unstable();
@@ -133,7 +133,7 @@ mod tests {
         let lessons = parse_lessons(&value).unwrap();
         assert_eq!(lessons.len(), 1);
         assert_eq!(lessons[0].periods, "1-2");
-        assert_eq!(semester_start(&serde_json::json!({"rqazcList":[{"rq":"2026-09-07"},{"rq":"2026-09-14"}]})),
-            Some("2026-09-07".to_owned()));
+        assert_eq!(semester_start(&serde_json::json!({"rqazcList":[{"rq":"2026-09-07"},{"rq":"2026/09/03"},{"rq":"2026.09.05"}]})),
+            Some("2026-09-03".to_owned()));
     }
 }
