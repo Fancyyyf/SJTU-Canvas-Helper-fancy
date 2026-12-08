@@ -10,14 +10,13 @@ use super::{
     debug::RequestLogId,
     constants::{
         AUTH_URL, CANVAS_LOGIN_URL, EXPRESS_LOGIN_URL, MY_SJTU_ACCOUNT_URL, MY_SJTU_URL,
-        VIDEO_BASE_URL, VIDEO_LOGIN_URL, VIDEO_OAUTH_KEY_URL,
     },
     Client,
 };
 use crate::{
     client::constants::{
         OAUTH_PATH, OAUTH_RANDOM, OAUTH_RANDOM_P1, OAUTH_RANDOM_P1_VAL, OAUTH_RANDOM_P2,
-        OAUTH_RANDOM_P2_VAL, VIDEO_CHUNK_SIZE, VIDEO_INFO_URL,
+        OAUTH_RANDOM_P2_VAL, VIDEO_CHUNK_SIZE,
     },
     error::{AppError, Result},
     model::{
@@ -49,11 +48,10 @@ use tokio::{sync::Mutex, task::JoinSet};
 
 const RESOURCE_MANAGE_BASE_URL: &str = "https://v.sjtu.edu.cn/jy-application-resourcemanage";
 const RESOURCE_MANAGE_UI_URL: &str = "https://v.sjtu.edu.cn/jy-application-resourcemanage-ui/";
+const VIDEO_JWT_REJECTED_STATUS: i64 = 10013;
 const VIDEO_SPACE_LAUNCH_URL: &str =
     "https://oc.sjtu.edu.cn/accounts/1/external_tools/3136?launch_type=global_navigation";
 const CANVAS_VIDEO_TOOL_ID: i64 = 8329;
-const LEGACY_VIDEO_LIST_URL: &str = "https://courses.sjtu.edu.cn/lti/vodVideo/findVodVideoList";
-const LEGACY_VIDEO_INFO_URL: &str = "https://courses.sjtu.edu.cn/lti/vodVideo/getVodVideoInfos";
 
 fn ppt_content_type(headers: &HeaderMap) -> &'static str {
     let Some(value) = headers.get(CONTENT_TYPE) else {
@@ -405,11 +403,15 @@ fn optional_api_data(value: &Value) -> Result<Option<&Value>> {
     let status = value_as_i64(value.get("status")).unwrap_or(200);
     if status != 200 {
         let message = first_string(value, &["message", "msg", "code"]);
-        return Err(AppError::VideoDownloadError(if message.is_empty() {
+        let message = if message.is_empty() {
             format!("Video service returned status {status}")
         } else {
             message
-        }));
+        };
+        return Err(match status {
+            401 | 403 | VIDEO_JWT_REJECTED_STATUS => AppError::VideoAuthorizationError(message),
+            _ => AppError::VideoDownloadError(message),
+        });
     }
 
     Ok(value
@@ -727,9 +729,17 @@ fn get_cookie_value(cookies: &str, name: &str) -> Option<String> {
 // Apis here are for course video
 // We take references from: https://github.com/prcwcy/sjtu-canvas-video-download/blob/master/sjtu_canvas_video.py
 impl Client {
+    pub(super) fn legacy_video_url(&self, path: &str) -> Url {
+        #[cfg(test)]
+        if let Some(origin) = &self.legacy_video_origin {
+            return origin.join(path).unwrap();
+        }
+        Url::parse("https://courses.sjtu.edu.cn").unwrap().join(path).unwrap()
+    }
+
     pub fn init_cookie(&self, cookie: &str) {
         self.jar
-            .add_cookie_str(cookie, &Url::parse(VIDEO_BASE_URL).unwrap());
+            .add_cookie_str(cookie, &self.legacy_video_url("/app"));
     }
 
     // The extra login flow may bounce across jAccount and my.sjtu domains,
@@ -773,32 +783,34 @@ impl Client {
     }
 
     pub async fn login_video_website(&self, cookie: &str) -> Result<Option<String>> {
-        // Keep the legacy OAuth flow isolated from Canvas LTI launches. Both
-        // services use jAccount, but mixing their transient cookies in the
-        // shared jar can make the legacy endpoint redirect back to itself.
+        let (_, login_jar) = self.open_legacy_video_session(cookie).await?;
+        let cookies = login_jar
+            .cookies(&self.legacy_video_url("/app"))
+            .and_then(|value| value.to_str().ok().map(str::to_owned));
+        if let Some(cookies) = &cookies {
+            self.init_cookie(cookies);
+            self.clear_legacy_video_session().await;
+        }
+        Ok(cookies)
+    }
+
+    pub(super) async fn open_legacy_video_session(&self, cookie: &str) -> Result<(reqwest::Client, Arc<Jar>)> {
         let login_jar = Arc::new(Jar::default());
         for url in [AUTH_URL, MY_SJTU_URL] {
             login_jar.add_cookie_str(cookie, &Url::parse(url).unwrap());
         }
         let login_client = reqwest::Client::builder()
             .no_proxy()
+            .timeout(std::time::Duration::from_secs(15))
             .redirect(Policy::limited(32))
             .cookie_provider(login_jar.clone())
             .build()?;
-        let response = login_client.get(VIDEO_LOGIN_URL).send().await?;
-        let url = response.url();
-        if let Some(domain) = url.domain() {
-            if domain == "jaccount.sjtu.edu.cn" {
-                return Err(AppError::LoginError);
-            }
+        let login_url = self.legacy_video_url("/app/oauth/2.0/login?login_type=outer");
+        let response = login_client.get(login_url.clone()).send().await?.error_for_status()?;
+        if response.url().origin() != login_url.origin() {
+            return Err(AppError::LoginError);
         }
-        if let Some(cookies) = login_jar.cookies(&Url::parse(VIDEO_BASE_URL).unwrap()) {
-            if let Ok(cookies) = cookies.to_str() {
-                self.init_cookie(cookies);
-                return Ok(Some(cookies.to_owned()));
-            }
-        }
-        Ok(None)
+        Ok((login_client, login_jar))
     }
 
     pub async fn login_canvas_website(&self, cookie: &str) -> Result<()> {
@@ -833,8 +845,9 @@ impl Client {
         Ok(!body.trim().is_empty())
     }
 
-    pub async fn get_page_items<T: Serialize + DeserializeOwned>(
+    async fn get_page_items<T: Serialize + DeserializeOwned>(
         &self,
+        client: &reqwest::Client,
         url: &str,
     ) -> Result<Vec<T>> {
         let mut page_index = 1;
@@ -842,9 +855,9 @@ impl Client {
 
         loop {
             let paged_url = format!("{url}pageSize=100&pageIndex={page_index}");
-            let item_page = self
-                .get_json_with_cookie::<_, ItemPage<T>>(&paged_url, None::<&str>)
-                .await?;
+            let request = client.get(&paged_url).header(ACCEPT, "application/json").build()?;
+            let response = self.debug_store.send(client, request).await?.error_for_status()?;
+            let item_page: ItemPage<T> = self.parse_response_json(response).await?;
             all_items.extend(item_page.list);
             let page = &item_page.page;
             if page.page_count == 0 || page.page_next == page_index {
@@ -855,14 +868,8 @@ impl Client {
         Ok(all_items)
     }
 
-    async fn get_video_space_token(&self) -> Result<String> {
-        self.authenticated_video_launch(VIDEO_SPACE_LAUNCH_URL).await
-    }
-
     pub async fn login_classroom_video(&self) -> Result<()> {
-        let token = self.get_video_space_token().await?;
-        *self.token.write().await = token;
-        Ok(())
+        self.with_video_launch(VIDEO_SPACE_LAUNCH_URL, |_| async { Ok(()) }).await
     }
 
     #[cfg(test)]
@@ -917,7 +924,12 @@ impl Client {
     }
 
     pub async fn list_video_space_courses(&self) -> Result<Vec<Course>> {
-        let token = self.get_video_space_token().await?;
+        self.with_video_launch(VIDEO_SPACE_LAUNCH_URL, |token| async move {
+            self.list_video_space_courses_with_token(&token).await
+        }).await
+    }
+
+    async fn list_video_space_courses_with_token(&self, token: &str) -> Result<Vec<Course>> {
         let mut courses = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for page in 1..=1000 {
@@ -926,7 +938,7 @@ impl Client {
                 .get(format!(
                     "{RESOURCE_MANAGE_BASE_URL}/v1/group_subject_vod_list/t-1"
                 ))
-                .header("jwt-token", &token)
+                .header("jwt-token", token)
                 .header(REFERER, RESOURCE_MANAGE_UI_URL)
                 .query(&[
                     ("page.pageIndex", page.to_string()),
@@ -958,10 +970,9 @@ impl Client {
     }
 
     pub async fn get_video_space_videos(&self, teaching_class_id: i64) -> Result<Vec<CanvasVideo>> {
-        let token = self.get_video_space_token().await?;
-        *self.token.write().await = token.clone();
-        self.get_videos_for_teaching_class(teaching_class_id, token, VideoSource::VideoSpace)
-            .await
+        self.with_video_launch(VIDEO_SPACE_LAUNCH_URL, |token| async move {
+            self.get_videos_for_teaching_class(teaching_class_id, token, VideoSource::VideoSpace).await
+        }).await
     }
 
     fn get_form_submission_from_doc(
@@ -998,9 +1009,10 @@ impl Client {
 
     async fn get_launch_form_from_url(
         &self,
+        client: &reqwest::Client,
         url: &str,
     ) -> Result<(String, HashMap<String, String>)> {
-        let response = self.video_browser_client().await.get(url).send().await?.error_for_status()?;
+        let response = client.get(url).send().await?.error_for_status()?;
         let response_url = response.url().clone();
         let body = response.text().await?;
         let document = Document::from(body.as_str());
@@ -1008,7 +1020,7 @@ impl Client {
         Ok((self.resolve_form_action(&response_url, &action)?, data))
     }
 
-    async fn get_course_external_tool_urls(&self, course_id: i64) -> Result<Vec<String>> {
+    async fn get_course_external_tool_urls(&self, client: &reqwest::Client, course_id: i64) -> Result<Vec<String>> {
         let base_url = Url::parse(self.base_url.read().await.trim_end_matches('/')).map_err(|error| {
             AppError::VideoDownloadError(format!("Invalid Canvas base URL: {error}"))
         })?;
@@ -1017,81 +1029,86 @@ impl Client {
             .map_err(|error| {
                 AppError::VideoDownloadError(format!("Invalid Canvas tabs URL: {error}"))
             })?;
-        let response = self.video_browser_client().await.get(url).send().await?.error_for_status()?;
+        let response = client.get(url).send().await?.error_for_status()?;
         let value: Value = serde_json::from_slice(&response.bytes().await?)?;
         Ok(external_tool_urls_from_tabs(&value, &base_url))
     }
 
-    async fn get_video_launch_token(&self, course_id: i64) -> Result<String> {
-        let url = format!("https://oc.sjtu.edu.cn/courses/{course_id}/external_tools/{CANVAS_VIDEO_TOOL_ID}");
-        self.authenticated_video_launch(&url).await
-    }
-
-    async fn get_teaching_class_id_token(&self, course_id: i64) -> Result<(i64, String)> {
-        let token = self.get_video_launch_token(course_id).await?;
+    async fn get_video_teaching_class_id(&self, token: &str) -> Result<i64> {
         let url = format!("{RESOURCE_MANAGE_BASE_URL}/lms/launch-context");
         let response = self
             .cli
             .get(url)
-            .header("jwt-token", &token)
+            .header("jwt-token", token)
             .header(REFERER, RESOURCE_MANAGE_UI_URL)
             .send()
             .await?
             .error_for_status()?;
         let value: Value = serde_json::from_slice(&response.bytes().await?)?;
         let data = api_data(&value)?;
-        let teaching_class_id = value_as_i64(
+        value_as_i64(
             data.get("canvasRecord")
                 .and_then(|record| record.get("teachingClassId")),
         )
-        .ok_or_else(|| AppError::VideoDownloadError("Teaching class id is missing".to_string()))?;
-        Ok((teaching_class_id, token))
+        .ok_or_else(|| AppError::VideoDownloadError("Teaching class id is missing".to_string()))
     }
 
     pub async fn get_canvas_videos(&self, course_id: i64) -> Result<Vec<CanvasVideo>> {
-        let (teaching_class_id, token) = self.get_teaching_class_id_token(course_id).await?;
-        *self.token.write().await = token.to_owned();
-        self.get_videos_for_teaching_class(teaching_class_id, token, VideoSource::Canvas)
-            .await
+        let url = format!("https://oc.sjtu.edu.cn/courses/{course_id}/external_tools/{CANVAS_VIDEO_TOOL_ID}");
+        self.with_video_launch(&url, |token| async move {
+            let teaching_class_id = self.get_video_teaching_class_id(&token).await?;
+            self.get_videos_for_teaching_class(teaching_class_id, token, VideoSource::Canvas).await
+        }).await
     }
 
-    async fn live_teaching_class_token(&self, canvas_course_id: Option<i64>, teaching_class_id: Option<i64>) -> Result<(i64, String)> {
-        let (id, token) = if let Some(id) = teaching_class_id.filter(|id| *id > 0) {
-            (id, self.get_video_space_token().await?)
+    async fn with_live_video_launch<T, F>(
+        &self,
+        canvas_course_id: Option<i64>,
+        teaching_class_id: Option<i64>,
+        request: impl Fn(i64, String) -> F,
+    ) -> Result<T>
+    where
+        F: std::future::Future<Output = Result<T>>,
+    {
+        if let Some(id) = teaching_class_id.filter(|id| *id > 0) {
+            self.with_video_launch(VIDEO_SPACE_LAUNCH_URL, |token| request(id, token)).await
         } else if let Some(id) = canvas_course_id.filter(|id| *id > 0) {
-            self.get_teaching_class_id_token(id).await?
+            let url = format!("https://oc.sjtu.edu.cn/courses/{id}/external_tools/{CANVAS_VIDEO_TOOL_ID}");
+            self.with_video_launch(&url, |token| async {
+                let teaching_class_id = self.get_video_teaching_class_id(&token).await?;
+                request(teaching_class_id, token).await
+            }).await
         } else {
-            return Err(AppError::VideoDownloadError("当前课程没有可用的直播来源".into()));
-        };
-        *self.token.write().await = token.clone();
-        Ok((id, token))
+            Err(AppError::VideoDownloadError("当前课程没有可用的直播来源".into()))
+        }
     }
 
     pub async fn get_video_live_sessions(&self, canvas_course_id: Option<i64>, teaching_class_id: Option<i64>) -> Result<CanvasLiveList> {
-        let (id, token) = self.live_teaching_class_token(canvas_course_id, teaching_class_id).await?;
-        let response = self.cli.get(format!("{RESOURCE_MANAGE_BASE_URL}/v1/vod_live/t-1"))
-            .header(REFERER, RESOURCE_MANAGE_UI_URL).header("jwt-token", token)
-            .query(&[("page.pageIndex", "1".to_string()), ("page.pageSize", "1000".to_string()),
-                ("page.orders[0].asc", "true".to_string()), ("page.orders[0].field", "courBeginTime".to_string()),
-                ("liveDay", "0".to_string()), ("teclId", id.to_string())])
-            .send().await?.error_for_status()?;
-        live_sessions_from_response(&serde_json::from_slice(&response.bytes().await?)?)
+        self.with_live_video_launch(canvas_course_id, teaching_class_id, |id, token| async move {
+            let response = self.cli.get(format!("{RESOURCE_MANAGE_BASE_URL}/v1/vod_live/t-1"))
+                .header(REFERER, RESOURCE_MANAGE_UI_URL).header("jwt-token", token)
+                .query(&[("page.pageIndex", "1".to_string()), ("page.pageSize", "1000".to_string()),
+                    ("page.orders[0].asc", "true".to_string()), ("page.orders[0].field", "courBeginTime".to_string()),
+                    ("liveDay", "0".to_string()), ("teclId", id.to_string())])
+                .send().await?.error_for_status()?;
+            live_sessions_from_response(&serde_json::from_slice(&response.bytes().await?)?)
+        }).await
     }
 
     pub async fn get_video_live_info(&self, course_id: &str, canvas_course_id: Option<i64>, teaching_class_id: Option<i64>) -> Result<CanvasLiveInfo> {
-        let (_, token) = self.live_teaching_class_token(canvas_course_id, teaching_class_id).await?;
-        let response = self.cli.get(format!("{RESOURCE_MANAGE_BASE_URL}/v1/course_vod_videoinfos"))
-            .header(REFERER, RESOURCE_MANAGE_UI_URL).header("jwt-token", token)
-            .query(&[("courseId", course_id), ("playType", "3")])
-            .send().await?.error_for_status()?;
-        live_info_from_response(&serde_json::from_slice(&response.bytes().await?)?)
+        self.with_live_video_launch(canvas_course_id, teaching_class_id, |_, token| async move {
+            let response = self.cli.get(format!("{RESOURCE_MANAGE_BASE_URL}/v1/course_vod_videoinfos"))
+                .header(REFERER, RESOURCE_MANAGE_UI_URL).header("jwt-token", token)
+                .query(&[("courseId", course_id), ("playType", "3")])
+                .send().await?.error_for_status()?;
+            live_info_from_response(&serde_json::from_slice(&response.bytes().await?)?)
+        }).await
     }
 
-    async fn get_legacy_canvas_course_id(&self, course_id: i64) -> Result<Option<String>> {
-        let tool_urls = self.get_course_external_tool_urls(course_id).await?;
-        let client = self.video_browser_client().await;
+    async fn get_legacy_canvas_course_id(&self, client: &reqwest::Client, course_id: i64) -> Result<Option<String>> {
+        let tool_urls = self.get_course_external_tool_urls(client, course_id).await?;
         for tool_url in tool_urls {
-            let Ok((action, data)) = self.get_launch_form_from_url(&tool_url).await else {
+            let Ok((action, data)) = self.get_launch_form_from_url(client, &tool_url).await else {
                 continue;
             };
             let Ok(response) = client.post(&action).form(&data).send().await else {
@@ -1112,7 +1129,7 @@ impl Client {
             let Ok(location) = action_url.join(location) else {
                 continue;
             };
-            if location.host_str() != Some("courses.sjtu.edu.cn") {
+            if location.origin() != self.legacy_video_url("/lti/vodVideo/findVodVideoList").origin() {
                 continue;
             }
             // The legacy page embeds the still-percent-encoded token directly in
@@ -1125,13 +1142,12 @@ impl Client {
         Ok(None)
     }
 
-    async fn get_legacy_videos_from_lti(&self, course_id: i64) -> Result<Vec<CanvasVideo>> {
-        let Some(canvas_course_id) = self.get_legacy_canvas_course_id(course_id).await? else {
+    async fn get_legacy_videos_from_lti(&self, client: &reqwest::Client, course_id: i64) -> Result<Vec<CanvasVideo>> {
+        let Some(canvas_course_id) = self.get_legacy_canvas_course_id(client, course_id).await? else {
             return Ok(Vec::new());
         };
-        let response = self
-            .cli
-            .post(LEGACY_VIDEO_LIST_URL)
+        let response = client
+            .post(self.legacy_video_url("/lti/vodVideo/findVodVideoList"))
             .form(&[
                 ("pageIndex", "1"),
                 ("pageSize", "1000"),
@@ -1148,12 +1164,9 @@ impl Client {
             .unwrap_or_default())
     }
 
-    async fn find_legacy_subjects(&self, course_name: &str) -> Result<Vec<LegacySubject>> {
-        let response = self
-            .cli
-            .post(format!(
-                "{VIDEO_BASE_URL}/system/course/subject/findSubjectVodList"
-            ))
+    async fn find_legacy_subjects(&self, client: &reqwest::Client, course_name: &str) -> Result<Vec<LegacySubject>> {
+        let response = client
+            .post(self.legacy_video_url("/app/system/course/subject/findSubjectVodList"))
             .form(&[
                 ("termTimeId", ""),
                 ("firstFromCache", "true"),
@@ -1177,19 +1190,29 @@ impl Client {
         course_name: &str,
         term_name: &str,
         teacher_names: &[String],
+        saved_cookies: &str,
     ) -> Result<Vec<CanvasVideo>> {
-        let videos = self.get_legacy_videos_from_lti(course_id).await?;
-        if !videos.is_empty() || course_name.trim().is_empty() {
-            return Ok(videos);
+        let browser = self.video_browser_client().await;
+        match self.get_legacy_videos_from_lti(&browser, course_id).await {
+            Ok(videos) if !videos.is_empty() || course_name.trim().is_empty() => return Ok(videos),
+            Ok(_) => (),
+            Err(error) if course_name.trim().is_empty() || !super::video_auth::legacy_session_rejected(&error) => return Err(error),
+            Err(_) => tracing::info!("Legacy Canvas video session rejected; trying the legacy website"),
         }
 
+        self.with_legacy_video_session(saved_cookies, |client| async move {
+            self.search_legacy_videos(&client, course_name, term_name, teacher_names).await
+        }).await
+    }
+
+    async fn search_legacy_videos(&self, client: &reqwest::Client, course_name: &str, term_name: &str, teacher_names: &[String]) -> Result<Vec<CanvasVideo>> {
         let normalized_name = normalize_legacy_match(course_name);
         let normalized_teachers: Vec<String> = teacher_names
             .iter()
             .map(|teacher| normalize_legacy_match(teacher))
             .filter(|teacher| !teacher.is_empty())
             .collect();
-        let subjects = self.find_legacy_subjects(course_name).await?;
+        let subjects = self.find_legacy_subjects(client, course_name).await?;
         let mut candidates: Vec<LegacySubject> = subjects
             .into_iter()
             .filter(|subject| subject.subject_id > 0 && subject.tecl_id > 0)
@@ -1213,7 +1236,7 @@ impl Client {
         let mut videos = Vec::new();
         for subject in candidates {
             if let Some(course) = self
-                .get_video_course(subject.subject_id, subject.tecl_id)
+                .get_video_course_with_client(client, subject.subject_id, subject.tecl_id)
                 .await?
             {
                 videos.extend(legacy_videos_from_course(course));
@@ -1222,10 +1245,22 @@ impl Client {
         Ok(videos)
     }
 
-    pub async fn get_legacy_video_info(&self, video_id: &str) -> Result<VideoInfo> {
-        let response = self
-            .cli
-            .post(LEGACY_VIDEO_INFO_URL)
+    pub async fn get_legacy_video_info(&self, video_id: &str, saved_cookies: &str) -> Result<VideoInfo> {
+        match self.get_legacy_lti_video_info(video_id).await {
+            Ok(info) => Ok(info),
+            Err(error) => {
+                let Ok(numeric_id) = video_id.parse() else { return Err(error); };
+                self.with_legacy_video_session(saved_cookies, |client| async move {
+                    let key = self.get_oauth_consumer_key_with_client(&client).await?.ok_or(AppError::LoginError)?;
+                    self.get_video_info_with_client(&client, numeric_id, &key).await
+                }).await
+            }
+        }
+    }
+
+    async fn get_legacy_lti_video_info(&self, video_id: &str) -> Result<VideoInfo> {
+        let response = self.video_browser_client().await
+            .post(self.legacy_video_url("/lti/vodVideo/getVodVideoInfos"))
             .form(&[
                 ("playTypeHls", "true"),
                 ("id", video_id),
@@ -1290,7 +1325,14 @@ impl Client {
     }
 
     pub async fn get_oauth_consumer_key(&self) -> Result<Option<String>> {
-        let resp = self.get_request(VIDEO_OAUTH_KEY_URL, None::<&str>).await?;
+        self.get_oauth_consumer_key_with_client(&self.cli).await
+    }
+
+    async fn get_oauth_consumer_key_with_client(&self, client: &reqwest::Client) -> Result<Option<String>> {
+        let request = client
+            .get(self.legacy_video_url("/app/vodvideo/vodVideoPlay.d2j?ssoCheckToken=ssoCheckToken&refreshToken=&accessToken=&userId=&"))
+            .build()?;
+        let resp = self.debug_store.send(client, request).await?.error_for_status()?;
         let body = resp.text().await?;
         let document = Document::from(body.as_str());
 
@@ -1312,10 +1354,14 @@ impl Client {
         subject_id: i64,
         tecl_id: i64,
     ) -> Result<Option<VideoCourse>> {
-        let url = format!(
-            "{VIDEO_BASE_URL}/system/resource/vodVideo/getCourseListBySubject?orderField=courTimes&subjectId={subject_id}&teclId={tecl_id}&",
-        );
-        let mut courses = self.get_page_items(&url).await?;
+        self.get_video_course_with_client(&self.cli, subject_id, tecl_id).await
+    }
+
+    async fn get_video_course_with_client(&self, client: &reqwest::Client, subject_id: i64, tecl_id: i64) -> Result<Option<VideoCourse>> {
+        let url = self.legacy_video_url(&format!(
+            "/app/system/resource/vodVideo/getCourseListBySubject?orderField=courTimes&subjectId={subject_id}&teclId={tecl_id}&",
+        ));
+        let mut courses = self.get_page_items(client, url.as_str()).await?;
         Ok((!courses.is_empty()).then(|| courses.remove(0)))
     }
 
@@ -1471,17 +1517,22 @@ impl Client {
     }
 
     pub async fn get_canvas_video_info(&self, video_id: &str) -> Result<VideoInfo> {
-        let token = self.token.read().await.clone();
-        let value = self.canvas_video_info_response(video_id, &token).await?;
-        // Course launches can replace the shared JWT while the video remains
-        // playable. A successful but empty VOD response gets one fresh launch;
-        // HTTP/service errors and malformed payloads retain their real errors.
-        if value.get("data").is_some_and(Value::is_null) && optional_api_data(&value)?.is_none() {
-            let token = self.get_video_space_token().await?;
-            *self.token.write().await = token.clone();
-            return video_info_from_response(&self.canvas_video_info_response(video_id, &token).await?);
+        let (generation, token) = self.current_video_launch().await;
+        let result = self.canvas_video_info_response(video_id, &token).await.and_then(|value| {
+            if value.get("data").is_some_and(Value::is_null) && optional_api_data(&value)?.is_none() {
+                Ok(None)
+            } else {
+                video_info_from_response(&value).map(Some)
+            }
+        });
+        match result {
+            Ok(Some(info)) => return Ok(info),
+            Ok(None) => (),
+            Err(error) if super::video_auth::token_rejected(&error) => (),
+            Err(error) => return Err(error),
         }
-        video_info_from_response(&value)
+        let token = self.fresh_video_launch(VIDEO_SPACE_LAUNCH_URL, generation).await?;
+        video_info_from_response(&self.canvas_video_info_response(video_id, &token).await?)
     }
 
     async fn canvas_video_info_response(&self, video_id: &str, token: &str) -> Result<Value> {
@@ -1504,6 +1555,10 @@ impl Client {
         video_id: i64,
         oauth_consumer_key: &str,
     ) -> Result<VideoInfo> {
+        self.get_video_info_with_client(&self.cli, video_id, oauth_consumer_key).await
+    }
+
+    async fn get_video_info_with_client(&self, client: &reqwest::Client, video_id: i64, oauth_consumer_key: &str) -> Result<VideoInfo> {
         let mut form_data = HashMap::new();
         let oauth_nonce = self.get_oauth_nonce();
         let oauth_signature = self.get_oauth_signature(video_id, &oauth_nonce, oauth_consumer_key);
@@ -1515,9 +1570,8 @@ impl Client {
         form_data.insert(OAUTH_RANDOM_P1, OAUTH_RANDOM_P1_VAL);
         form_data.insert(OAUTH_RANDOM_P2, OAUTH_RANDOM_P2_VAL);
 
-        let response = self
-            .cli
-            .post(VIDEO_INFO_URL)
+        let response = client
+            .post(self.legacy_video_url("/app/system/resource/vodVideo/getvideoinfos"))
             .form(&form_data)
             .header(ACCEPT, "application/json")
             .header("oauth-consumer-key", oauth_consumer_key)
@@ -2170,10 +2224,9 @@ mod tests {
             "data": {"records": [{"id": 7}]}
         }))
         .is_err());
-        assert!(video_space_courses_from_response(&serde_json::json!({
-            "status": 401, "message": "expired"
-        }))
-        .is_err());
+        assert!(matches!(video_space_courses_from_response(&serde_json::json!({
+            "status": 10013, "message": "expired"
+        })), Err(AppError::VideoAuthorizationError(_))));
     }
 
     #[test]
@@ -2211,6 +2264,46 @@ mod tests {
             raw_query_parameter(&url, "canvasCourseId").as_deref(),
             Some("abc%2Fdef%2Bghi")
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_lti_list_reuses_its_browser_cookie() {
+        use httpmock::prelude::*;
+        let canvas = MockServer::start();
+        let legacy = MockServer::start();
+        canvas.mock(|when, then| {
+            when.path("/api/v1/courses/123/tabs");
+            then.json_body(serde_json::json!([{
+                "id": "context_external_tool_456",
+                "html_url": "/courses/123/external_tools/456"
+            }]));
+        });
+        canvas.mock(|when, then| {
+            when.path("/courses/123/external_tools/456");
+            then.body(format!(r#"<form action="{}/lti/launch"><input name="signed" value="yes"></form>"#, legacy.base_url()));
+        });
+        let launch = legacy.mock(|when, then| {
+            when.method(POST).path("/lti/launch").body("signed=yes");
+            then.status(302)
+                .header("Set-Cookie", "legacy_session=valid; Path=/lti")
+                .header("Location", "/lti/app?canvasCourseId=abc%2Fdef");
+        });
+        let list = legacy.mock(|when, then| {
+            when.method(POST).path("/lti/vodVideo/findVodVideoList")
+                .header("Cookie", "legacy_session=valid")
+                .body_contains("canvasCourseId=abc%252Fdef");
+            then.json_body(serde_json::json!({"body": {"list": [{"videoId": "123"}]}}));
+        });
+        let mut client = Client::new_without_proxy(canvas.base_url().as_str(), "", "", "", None);
+        client.legacy_video_origin = Some(Url::parse(&legacy.base_url()).unwrap());
+        client.video_auth.lock().await.session = Some(
+            reqwest::Client::builder().no_proxy().redirect(Policy::none()).cookie_store(true).build().unwrap(),
+        );
+        let videos = client.get_legacy_videos(123, "", "", &[], "").await.unwrap();
+        assert_eq!(videos.len(), 1);
+        assert_eq!(videos[0].video_id, "123");
+        launch.assert();
+        list.assert();
     }
 
     #[test]

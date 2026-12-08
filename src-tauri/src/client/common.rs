@@ -1,5 +1,5 @@
 use reqwest::{
-    header::{HeaderValue, ACCEPT, CONTENT_TYPE},
+    header::CONTENT_TYPE,
     Body, Response,
 };
 use serde::{de::DeserializeOwned, Serialize};
@@ -152,23 +152,6 @@ impl Client {
         Ok(res)
     }
 
-    pub async fn get_json_with_cookie<T: Serialize + ?Sized, D: DeserializeOwned>(
-        &self,
-        url: &str,
-        query: Option<&T>,
-    ) -> Result<D> {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        let mut req = self.cli.get(url).headers(headers);
-
-        if let Some(query) = query {
-            req = req.query(query);
-        }
-
-        let req = req.build()?;
-        let response = self.execute_request(req).await?;
-        self.parse_response_json(response).await
-    }
 }
 
 #[cfg(test)]

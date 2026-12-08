@@ -52,6 +52,8 @@ pub enum AppError {
     OpenStderrError,
     #[error("Failed to download video {0}")]
     VideoDownloadError(String),
+    #[error("Video authorization failed: {0}")]
+    VideoAuthorizationError(String),
     #[error("Unsupported file extension {0}")]
     UnsupportedFileExtensionError(String),
     #[error("PDF extract output error: {0}")]
@@ -94,6 +96,7 @@ impl AppError {
             Self::OpenStdoutError => "PROCESS.STDOUT_UNAVAILABLE",
             Self::OpenStderrError => "PROCESS.STDERR_UNAVAILABLE",
             Self::VideoDownloadError(_) => "VIDEO.OPERATION_FAILED",
+            Self::VideoAuthorizationError(_) => "VIDEO.AUTHORIZATION_FAILED",
             Self::UnsupportedFileExtensionError(_) => "FILE.UNSUPPORTED_EXTENSION",
             Self::PDFOutputError(_) => "FILE.PDF_EXTRACT_FAILED",
             Self::DocxReaderError(_) => "FILE.DOCX_READ_FAILED",

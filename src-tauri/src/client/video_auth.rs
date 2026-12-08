@@ -1,7 +1,9 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 
-use reqwest::{cookie::Jar, redirect::Policy};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use reqwest::{cookie::Jar, redirect::Policy, StatusCode};
 use tauri::Url;
+use tokio::sync::Mutex;
 
 use super::{
     constants::{AUTH_URL, CANVAS_LOGIN_URL, MY_SJTU_URL},
@@ -15,8 +17,37 @@ use crate::error::{AppError, Result};
 pub(super) struct VideoAuth {
     canvas_token: String,
     ja_auth_cookie: String,
-    session: Option<reqwest::Client>,
+    pub(super) session: Option<reqwest::Client>,
     pub(super) method: Option<VideoAuthMethod>,
+    generation: u64,
+    launches: HashMap<String, CachedLaunch>,
+    legacy_session: Arc<Mutex<Option<reqwest::Client>>>,
+}
+
+#[derive(Clone)]
+struct CachedLaunch {
+    value: Arc<str>,
+    expires_at: i64,
+}
+
+fn token_expiry(token: &str) -> Option<i64> {
+    let payload = URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&payload).ok()?;
+    claims.get("exp")?.as_i64()
+}
+
+pub(super) fn token_rejected(error: &AppError) -> bool {
+    matches!(error, AppError::VideoAuthorizationError(_))
+        || matches!(error, AppError::Network(error)
+            if matches!(error.status(), Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)))
+}
+
+pub(super) fn legacy_session_rejected(error: &AppError) -> bool {
+    matches!(error, AppError::LoginError) || token_rejected(error)
+}
+
+fn legacy_login_error() -> AppError {
+    AppError::VideoDownloadError("旧版课堂视频登录态不可用，请前往设置扫码登录后刷新重试。".into())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -37,9 +68,11 @@ impl Client {
         let mut auth = self.video_auth.lock().await;
         if reset || auth.canvas_token != token || auth.ja_auth_cookie != cookie {
             self.subtitle_proofread.clear().await;
+            let generation = auth.generation.wrapping_add(1);
             *auth = VideoAuth {
                 canvas_token: token.into(),
                 ja_auth_cookie: cookie.into(),
+                generation,
                 ..Default::default()
             };
             self.token.write().await.clear();
@@ -48,16 +81,98 @@ impl Client {
 
     // One lock covers the whole login chain so concurrent course/live requests
     // share the authenticated browser session instead of consuming the same ticket.
+    #[cfg(test)]
     pub(super) async fn authenticated_video_launch(&self, launch_url: &str) -> Result<String> {
         self.authenticated_video_launch_with_sso(launch_url, CANVAS_LOGIN_URL)
             .await
     }
 
+    pub(super) async fn with_video_launch<T, F>(
+        &self,
+        launch_url: &str,
+        request: impl Fn(String) -> F,
+    ) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        let (token, generation) = self
+            .authenticated_video_launch_record_with_sso(launch_url, CANVAS_LOGIN_URL, None)
+            .await?;
+        self.remember_video_launch(&token, generation).await?;
+        let result = request(token.clone()).await;
+        if !matches!(&result, Err(error) if token_rejected(error)) {
+            return result;
+        }
+
+        self.discard_video_launch(launch_url, &token, generation).await?;
+        let (refreshed, next_generation) = self
+            .authenticated_video_launch_record_with_sso(launch_url, CANVAS_LOGIN_URL, Some(generation))
+            .await?;
+        self.remember_video_launch(&refreshed, next_generation).await?;
+        let result = request(refreshed.clone()).await;
+        if matches!(&result, Err(error) if token_rejected(error)) {
+            let _ = self.discard_video_launch(launch_url, &refreshed, next_generation).await;
+        }
+        result
+    }
+
+    pub(super) async fn current_video_launch(&self) -> (u64, String) {
+        let auth = self.video_auth.lock().await;
+        (auth.generation, self.token.read().await.clone())
+    }
+
+    pub(super) async fn fresh_video_launch(&self, launch_url: &str, generation: u64) -> Result<String> {
+        {
+            let mut auth = self.video_auth.lock().await;
+            if auth.generation != generation {
+                return Err(AppError::LoginError);
+            }
+            auth.launches.remove(launch_url);
+        }
+        let (token, next_generation) = self
+            .authenticated_video_launch_record_with_sso(launch_url, CANVAS_LOGIN_URL, Some(generation))
+            .await?;
+        self.remember_video_launch(&token, next_generation).await?;
+        Ok(token)
+    }
+
+    async fn remember_video_launch(&self, token: &str, generation: u64) -> Result<()> {
+        let auth = self.video_auth.lock().await;
+        if auth.generation != generation {
+            return Err(AppError::LoginError);
+        }
+        *self.token.write().await = token.to_owned();
+        Ok(())
+    }
+
+    async fn discard_video_launch(&self, launch_url: &str, token: &str, generation: u64) -> Result<()> {
+        let mut auth = self.video_auth.lock().await;
+        if auth.generation != generation {
+            return Err(AppError::LoginError);
+        }
+        if auth.launches.get(launch_url).is_some_and(|cached| cached.value.as_ref() == token) {
+            auth.launches.remove(launch_url);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     async fn authenticated_video_launch_with_sso(
         &self,
         launch_url: &str,
         sso_url: &str,
     ) -> Result<String> {
+        self.authenticated_video_launch_record_with_sso(launch_url, sso_url, None)
+            .await
+            .map(|(token, _)| token)
+    }
+
+    async fn authenticated_video_launch_record_with_sso(
+        &self,
+        launch_url: &str,
+        sso_url: &str,
+        expected_generation: Option<u64>,
+    ) -> Result<(String, u64)> {
         let base =
             Url::parse(self.base_url.read().await.as_str()).map_err(|_| AppError::LoginError)?;
         // Existing video entry points belong to SJTU Canvas even for a JI account.
@@ -69,9 +184,18 @@ impl Client {
             return Err(AppError::LoginError);
         }
         let mut auth = self.video_auth.lock().await;
+        if expected_generation.is_some_and(|generation| generation != auth.generation) {
+            return Err(AppError::LoginError);
+        }
+        if let Some(cached) = auth.launches.get(launch.as_str()) {
+            if cached.expires_at > chrono::Utc::now().timestamp() + 60 {
+                return Ok((cached.value.to_string(), auth.generation));
+            }
+        }
+        auth.launches.remove(launch.as_str());
         if let Some(client) = &auth.session {
             if let Ok(token) = self.follow_video_launch(client, launch.as_str()).await {
-                return Ok(token);
+                return Ok((Self::cache_video_launch(&mut auth, launch.as_str(), token), auth.generation));
             }
             auth.session = None;
             auth.method = None;
@@ -130,7 +254,7 @@ impl Client {
                     tracing::info!(?method, "Classroom video authentication completed");
                     auth.session = Some(client);
                     auth.method = Some(method);
-                    return Ok(token);
+                    return Ok((Self::cache_video_launch(&mut auth, launch.as_str(), token), auth.generation));
                 }
                 Err(_) => tracing::info!(
                     ?method,
@@ -141,6 +265,16 @@ impl Client {
         Err(login_error())
     }
 
+    fn cache_video_launch(auth: &mut VideoAuth, launch_url: &str, token: String) -> String {
+        if let Some(expires_at) = token_expiry(&token).filter(|expiry| *expiry > chrono::Utc::now().timestamp() + 60) {
+            auth.launches.insert(launch_url.to_owned(), CachedLaunch {
+                value: Arc::from(token.as_str()),
+                expires_at,
+            });
+        }
+        token
+    }
+
     pub(super) async fn video_browser_client(&self) -> reqwest::Client {
         self.video_auth
             .lock()
@@ -148,6 +282,60 @@ impl Client {
             .session
             .clone()
             .unwrap_or_else(|| self.cli.clone())
+    }
+
+    pub(super) async fn clear_legacy_video_session(&self) {
+        let session = self.video_auth.lock().await.legacy_session.clone();
+        *session.lock().await = None;
+    }
+
+    pub(super) async fn with_legacy_video_session<T, F>(
+        &self,
+        saved_cookies: &str,
+        request: impl Fn(reqwest::Client) -> F,
+    ) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        let (session, ja_cookie) = {
+            let auth = self.video_auth.lock().await;
+            (auth.legacy_session.clone(), auth.ja_auth_cookie.clone())
+        };
+        let mut session = session.lock().await;
+        if session.is_some() || !saved_cookies.is_empty() || ja_cookie.trim().is_empty() {
+            let initial = match session.as_ref() {
+                Some(client) => client.clone(),
+                None => {
+                    let jar = Arc::new(Jar::default());
+                    let url = self.legacy_video_url("/app");
+                    for cookie in saved_cookies.split(';').map(str::trim).filter(|cookie| !cookie.is_empty()) {
+                        jar.add_cookie_str(cookie, &url);
+                    }
+                    reqwest::Client::builder()
+                        .timeout(Duration::from_secs(15))
+                        .cookie_provider(jar)
+                        .build()?
+                }
+            };
+            match request(initial).await {
+                Err(error) if legacy_session_rejected(&error) => (),
+                result => return result,
+            }
+            *session = None;
+        }
+        if ja_cookie.trim().is_empty() {
+            return Err(legacy_login_error());
+        }
+        let (client, _) = self.open_legacy_video_session(&format!("JAAuthCookie={ja_cookie}"))
+            .await
+            .map_err(|error| if legacy_session_rejected(&error) { legacy_login_error() } else { error })?;
+        match request(client.clone()).await {
+            Err(error) if legacy_session_rejected(&error) => Err(legacy_login_error()),
+            result => {
+                *session = Some(client);
+                result
+            }
+        }
     }
 }
 
@@ -441,5 +629,96 @@ mod tests {
             .await;
         assert!(client.video_auth.lock().await.session.is_none());
         assert!(client.token.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cached_video_launch_reuses_jwt_and_refreshes_once_after_rejection() {
+        let server = MockServer::start();
+        let url = server.url("/launch");
+        let expiry = chrono::Utc::now().timestamp() + 3600;
+        let make_jwt = |suffix: &str| {
+            let payload = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{expiry}}}"#));
+            format!("test.{payload}.{suffix}")
+        };
+        let old = make_jwt("old");
+        let new = make_jwt("new");
+        let mut launch = server.mock(|when, then| {
+            when.path("/launch");
+            then.status(302).header("Location", format!("/ui/#/?jwt_token={old}"));
+        });
+        let client = Client::new_without_proxy(server.base_url().as_str(), "", "", "", None);
+        client.video_auth.lock().await.session = Some(
+            reqwest::Client::builder().no_proxy().redirect(Policy::none()).build().unwrap(),
+        );
+        let read = |token: String| async move { Ok::<_, AppError>(token) };
+        assert_eq!(client.with_video_launch(&url, read).await.unwrap(), old);
+        assert_eq!(client.with_video_launch(&url, read).await.unwrap(), old);
+        launch.assert_hits(1);
+
+        launch.delete();
+        let refresh = server.mock(|when, then| {
+            when.path("/launch");
+            then.status(302).header("Location", format!("/ui/#/?jwt_token={new}"));
+        });
+        let reject_old = |token: String| {
+            let old = old.clone();
+            async move {
+                if token == old { Err(AppError::VideoAuthorizationError("expired".into())) }
+                else { Ok(token) }
+            }
+        };
+        let (first, second) = tokio::join!(
+            client.with_video_launch(&url, &reject_old),
+            client.with_video_launch(&url, &reject_old),
+        );
+        assert_eq!(first.unwrap(), new);
+        assert_eq!(second.unwrap(), new);
+        refresh.assert_hits(1);
+
+        let result = client.with_video_launch(&url, |_| async {
+            client.configure_video_auth("another-account", "", true).await;
+            Err::<(), _>(AppError::VideoAuthorizationError("expired".into()))
+        }).await;
+        assert!(matches!(result, Err(AppError::LoginError)));
+    }
+
+    #[tokio::test]
+    async fn legacy_session_recovers_from_expired_saved_cookie() {
+        let server = MockServer::start();
+        let expired = server.mock(|when, then| {
+            when.path("/app/data").header("cookie", "legacy=expired");
+            then.status(403);
+        });
+        let login = server.mock(|when, then| {
+            when.path("/app/oauth/2.0/login").query_param("login_type", "outer");
+            then.status(302)
+                .header("Set-Cookie", "legacy=fresh; Path=/app")
+                .header("Location", "/app/home");
+        });
+        let home = server.mock(|when, then| {
+            when.path("/app/home").header("cookie", "legacy=fresh");
+            then.status(200);
+        });
+        let fresh = server.mock(|when, then| {
+            when.path("/app/data").header("cookie", "legacy=fresh");
+            then.body("ready");
+        });
+        let mut client = Client::new_without_proxy(server.base_url().as_str(), "", "", "", None);
+        client.legacy_video_origin = Some(Url::parse(&server.base_url()).unwrap());
+        client.configure_video_auth("", "test-jaccount", false).await;
+        let read = |browser: reqwest::Client| {
+            let url = server.url("/app/data");
+            async move { Ok::<_, AppError>(browser.get(url).send().await?.error_for_status()?.text().await?) }
+        };
+        assert_eq!(client.with_legacy_video_session("legacy=expired", &read).await.unwrap(), "ready");
+        assert_eq!(client.with_legacy_video_session("legacy=expired", &read).await.unwrap(), "ready");
+        expired.assert_hits(1);
+        login.assert_hits(1);
+        home.assert_hits(1);
+        fresh.assert_hits(2);
+
+        client.configure_video_auth("another-account", "", true).await;
+        assert!(client.with_legacy_video_session("legacy=expired", &read).await.is_err());
+        login.assert_hits(1);
     }
 }
