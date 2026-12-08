@@ -16,9 +16,8 @@ import {
 } from "@mui/material";
 import { alpha, useTheme } from "@mui/material/styles";
 import { useEffect, useMemo, useRef, useState } from "react";
-import Markdown from "react-markdown";
 import type { Components } from "react-markdown";
-import remarkGfm from "remark-gfm";
+import MarkdownContent from "./markdown_content";
 
 import { formatDate } from "../lib/utils";
 
@@ -195,9 +194,9 @@ function ChatBubble({
               },
             }}
           >
-            <Markdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+            <MarkdownContent recoverWrappedMath components={markdownComponents}>
               {content}
-            </Markdown>
+            </MarkdownContent>
           </Box>
         )}
       </Box>

@@ -18,8 +18,7 @@ import {
 } from "@mui/material";
 import { alpha, useTheme } from "@mui/material/styles";
 import { useEffect, useMemo, useRef } from "react";
-import Markdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+import MarkdownContent from "../components/markdown_content";
 
 import BasicLayout from "../components/layout";
 import { WorkspaceHero } from "../components/workspace_hero";
@@ -154,7 +153,7 @@ function ChatBubble(message: CanvasAgentChatMessage & { agentName: string }) {
               },
             }}
           >
-            <Markdown remarkPlugins={[remarkGfm]}>{message.content}</Markdown>
+            <MarkdownContent recoverWrappedMath>{message.content}</MarkdownContent>
           </Box>
         )}
       </Box>
