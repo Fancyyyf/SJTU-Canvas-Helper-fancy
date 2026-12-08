@@ -39,6 +39,7 @@ export default function UsersPage() {
   const [operating, setOperating] = useState(false);
   const [users, setUsers] = useState<User[]>([]);
   const [selectedUsers, setSelectedUsers] = useState<User[]>([]);
+  const [memberQuery, setMemberQuery] = useState("");
   const { selectedCourseId, setSelectedCourseId } = useSelectedCourse();
   const [exportConfig, setExportConfig] = useState<ExportUsersConfig>({
     save_name: "用户名单",
@@ -47,6 +48,13 @@ export default function UsersPage() {
   const [rowsPerPage, setRowsPerPage] = useState(20);
   const courses = useCourses();
   const selectedCourse = courses.data.find((course) => course.id === selectedCourseId);
+
+  const filteredUsers = useMemo(() => {
+    const query = memberQuery.trim().toLocaleLowerCase();
+    if (!query) return users;
+    return users.filter((user) => [user.name, user.sortable_name, user.short_name, user.login_id, user.email ?? "", String(user.id)]
+      .some((value) => value.toLocaleLowerCase().includes(query)));
+  }, [users, memberQuery]);
 
   const handleGetUsers = useCallback(async (courseId: number) => {
     if (courseId === -1) {
@@ -73,6 +81,7 @@ export default function UsersPage() {
       }
       setSelectedCourseId(courseId);
       setSelectedUsers([]);
+      setMemberQuery("");
       setUsers([]);
       await handleGetUsers(courseId);
     },
@@ -90,7 +99,7 @@ export default function UsersPage() {
         messageApi.error("请输入导出文件名");
         return;
       }
-      const exportUsers = exportAll ? users : selectedUsers;
+      const exportUsers = exportAll ? filteredUsers : selectedUsers;
       if (exportUsers.length === 0) {
         messageApi.warning(exportAll ? "当前没有可导出的用户" : "请先选择要导出的用户");
         return;
@@ -102,12 +111,12 @@ export default function UsersPage() {
           saveName: `${exportConfig.save_name}.xlsx`,
           ...(selectedCourse ? { course: downloadCourseContext(selectedCourse) } : {}),
         });
-        messageApi.success(exportAll ? "导出全部成功" : "导出成功", 0.5);
+        messageApi.success(exportAll ? (memberQuery.trim() ? "导出筛选结果成功" : "导出全部成功") : "导出成功", 0.5);
       } catch (error) {
         messageApi.error(error as string);
       }
     },
-    [exportConfig.save_name, messageApi, selectedUsers, users, selectedCourse]
+    [exportConfig.save_name, messageApi, selectedUsers, filteredUsers, selectedCourse, memberQuery]
   );
 
   const selectedUserIds = useMemo(
@@ -115,14 +124,23 @@ export default function UsersPage() {
     [selectedUsers]
   );
 
+  const visibleSelectedCount = filteredUsers.filter((user) => selectedUserIds.has(user.id)).length;
+
+  const toggleFilteredUsers = (checked: boolean) => {
+    const visibleIds = new Set(filteredUsers.map((user) => user.id));
+    setSelectedUsers((current) => checked
+      ? [...current, ...filteredUsers.filter((user) => !current.some((selected) => selected.id === user.id))]
+      : current.filter((user) => !visibleIds.has(user.id)));
+  };
+
   const paginatedUsers = useMemo(() => {
     const start = page * rowsPerPage;
-    return users.slice(start, start + rowsPerPage);
-  }, [page, rowsPerPage, users]);
+    return filteredUsers.slice(start, start + rowsPerPage);
+  }, [page, rowsPerPage, filteredUsers]);
 
   useEffect(() => {
     setPage(0);
-  }, [selectedCourseId, users.length]);
+  }, [selectedCourseId, users.length, memberQuery]);
 
   return (
     <BasicLayout>
@@ -187,6 +205,14 @@ export default function UsersPage() {
                 <TableSkeleton rows={8} cols={6} />
               ) : users.length > 0 ? (
                 <>
+                  <TextField
+                    size="small"
+                    label="搜索成员"
+                    value={memberQuery}
+                    onChange={(event) => setMemberQuery(event.target.value)}
+                    placeholder="姓名、邮箱、学号或 ID"
+                    inputProps={{ "aria-label": "搜索成员" }}
+                  />
                   <Box
                     sx={{
                       borderRadius: "8px",
@@ -200,14 +226,14 @@ export default function UsersPage() {
                         <TableRow>
                           <TableCell padding="checkbox">
                             <Checkbox
-                              checked={users.length > 0 && selectedUsers.length === users.length}
+                              checked={filteredUsers.length > 0 && visibleSelectedCount === filteredUsers.length}
                               indeterminate={
-                                selectedUsers.length > 0 &&
-                                selectedUsers.length < users.length
+                                visibleSelectedCount > 0 &&
+                                visibleSelectedCount < filteredUsers.length
                               }
-                              onChange={(event) =>
-                                setSelectedUsers(event.target.checked ? users : [])
-                              }
+                              disabled={filteredUsers.length === 0}
+                              inputProps={{ "aria-label": "选择全部筛选结果" }}
+                              onChange={(event) => toggleFilteredUsers(event.target.checked)}
                             />
                           </TableCell>
                           <TableCell>ID</TableCell>
@@ -251,9 +277,11 @@ export default function UsersPage() {
                     </Table>
                   </Box>
 
+                  {filteredUsers.length === 0 && <Alert severity="info">没有符合搜索条件的成员。</Alert>}
+
                   <TablePagination
                     component="div"
-                    count={users.length}
+                    count={filteredUsers.length}
                     page={page}
                     onPageChange={(_, nextPage) => setPage(nextPage)}
                     rowsPerPage={rowsPerPage}
@@ -289,10 +317,10 @@ export default function UsersPage() {
                       <Button
                         variant="contained"
                         startIcon={<DownloadRoundedIcon />}
-                        disabled={operating}
+                        disabled={operating || filteredUsers.length === 0}
                         onClick={() => void handleExport(true)}
                       >
-                        导出全部
+                        {memberQuery.trim() ? "导出筛选结果" : "导出全部"}
                       </Button>
                       <Button
                         variant="outlined"
